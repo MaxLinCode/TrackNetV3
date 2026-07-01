@@ -270,7 +270,8 @@ def write_pred_video(video_file, pred_dict, save_file, traj_len=8, label_df=None
     cap = cv2.VideoCapture(video_file)
     fps = int(cap.get(cv2.CAP_PROP_FPS))
     w, h = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
-    fourcc = int(cap.get(cv2.CAP_PROP_FOURCC))
+    #fourcc = int(cap.get(cv2.CAP_PROP_FOURCC))
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')  # Safe for most .mp4 output
 
     # Read ground truth label if exists
     if label_df is not None:
@@ -535,3 +536,29 @@ def re_generate_median_files(data_dir):
                 get_rally_median(video_file)
             get_match_median(match_dir)
             print(f'Finish processing {match_name}.')
+
+def load_shuttle_positions(folder_path, base_name, num_frames=36, frame_width=512, frame_height=288):
+    # Initialize with zeros: shape (num_frames, 5) [x, y, visibility, vx, vy]
+    shuttle_data = np.zeros((num_frames, 5), dtype=np.float32)
+
+    csvFile = os.path.join(folder_path, f"{base_name}_ball.csv")
+    df = pd.read_csv(csvFile)
+    for _, row in df.iterrows():
+        frame = int(row['Frame'])
+        if int(row['Visibility']) == 1:
+            # Normalize x and y positions to [-1, 1]
+            normalized_x = (row['X'] / frame_width) * 2 - 1
+            normalized_y = (row['Y'] / frame_height) * 2 - 1
+            shuttle_data[frame, :3] = [normalized_x, normalized_y, 1.0]  # [x, y, visibility]
+        else:
+            shuttle_data[frame, :3] = [0.0, 0.0, 0.0]  # No visibility
+
+    # Calculate velocity [vx, vy]
+    for frame in range(1, num_frames):
+        if shuttle_data[frame, 2] == 1.0 and shuttle_data[frame - 1, 2] == 1.0:  # Both frames visible
+            shuttle_data[frame, 3] = shuttle_data[frame, 0] - shuttle_data[frame - 1, 0]  # vx
+            shuttle_data[frame, 4] = shuttle_data[frame, 1] - shuttle_data[frame - 1, 1]  # vy
+        else:
+            shuttle_data[frame, 3:] = [0.0, 0.0]  # No velocity if visibility is 0
+
+    return shuttle_data
