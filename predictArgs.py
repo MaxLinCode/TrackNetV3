@@ -52,8 +52,10 @@ def predict(indices, y_pred=None, c_pred=None, img_scaler=(1, 1)):
 
     # Transform input for heatmap prediction
     if y_pred is not None:
+        y_pred = y_pred.detach().cpu().numpy() if torch.is_tensor(y_pred) else np.asarray(y_pred)
+        peak_values = y_pred.reshape(*y_pred.shape[:2], -1).max(axis=2)
+        pred_dict['PeakValue'] = []
         y_pred = y_pred > 0.5
-        y_pred = y_pred.detach().cpu().numpy() if torch.is_tensor(y_pred) else y_pred
         y_pred = to_img_format(y_pred) # (N, L, H, W)
 
     # Transform input for coordinate prediction
@@ -82,6 +84,8 @@ def predict(indices, y_pred=None, c_pred=None, img_scaler=(1, 1)):
                 pred_dict['X'].append(cx_pred)
                 pred_dict['Y'].append(cy_pred)
                 pred_dict['Visibility'].append(vis_pred)
+                if y_pred is not None:
+                    pred_dict['PeakValue'].append(float(peak_values[n][f]))
                 prev_f_i = f_i
             else:
                 break
@@ -357,6 +361,8 @@ def run_prediction(
 
     # Write csv file
     pred_dict = inpaint_pred_dict if inpaintnet is not None else tracknet_pred_dict
+    if inpaintnet is not None and 'PeakValue' in tracknet_pred_dict:
+        pred_dict['PeakValue'] = tracknet_pred_dict['PeakValue']
     write_pred_csv(pred_dict, save_file=out_csv_file)
 
     # Write video with predicted coordinates
@@ -626,6 +632,8 @@ def run_prediction_batch(
 
             # Write csv file
             pred_dict = inpaint_pred_dict if inpaintnet is not None else tracknet_pred_dict
+            if inpaintnet is not None and 'PeakValue' in tracknet_pred_dict:
+                pred_dict['PeakValue'] = tracknet_pred_dict['PeakValue']
             write_pred_csv(pred_dict, save_file=out_csv_file)
 
             # Write video with predicted coordinates
