@@ -92,6 +92,13 @@ def predict(indices, y_pred=None, c_pred=None, img_scaler=(1, 1)):
 
     return pred_dict
 
+
+def _extend_prediction_dict(target, source):
+    for key, values in source.items():
+        if key not in target:
+            target[key] = []
+        target[key].extend(values)
+
 def run_prediction(
     video_file,
     tracknet_file='',
@@ -199,8 +206,7 @@ def run_prediction(
 
             # Predict
             tmp_pred = predict(i, y_pred=y_pred, img_scaler=img_scaler)
-            for key in tmp_pred.keys():
-                tracknet_pred_dict[key].extend(tmp_pred[key])
+            _extend_prediction_dict(tracknet_pred_dict, tmp_pred)
     else:
         # Create dataset with overlap sampling for temporal ensemble
         if large_video:
@@ -260,8 +266,7 @@ def run_prediction(
 
             # Predict
             tmp_pred = predict(ensemble_i, y_pred=ensemble_y_pred, img_scaler=img_scaler)
-            for key in tmp_pred.keys():
-                tracknet_pred_dict[key].extend(tmp_pred[key])
+            _extend_prediction_dict(tracknet_pred_dict, tmp_pred)
 
             # Update buffer, keep last predictions for ensemble in next iteration
             y_pred_buffer = y_pred_buffer[-buffer_size:]
@@ -291,8 +296,7 @@ def run_prediction(
 
                 # Predict
                 tmp_pred = predict(i, c_pred=coor_inpaint, img_scaler=img_scaler)
-                for key in tmp_pred.keys():
-                    inpaint_pred_dict[key].extend(tmp_pred[key])
+                _extend_prediction_dict(inpaint_pred_dict, tmp_pred)
 
         else:
             # Create dataset with overlap sampling for temporal ensemble
@@ -352,8 +356,7 @@ def run_prediction(
 
                 # Predict
                 tmp_pred = predict(ensemble_i, c_pred=ensemble_coor_inpaint, img_scaler=img_scaler)
-                for key in tmp_pred.keys():
-                    inpaint_pred_dict[key].extend(tmp_pred[key])
+                _extend_prediction_dict(inpaint_pred_dict, tmp_pred)
 
                 # Update buffer, keep last predictions for ensemble in next iteration
                 coor_inpaint_buffer = coor_inpaint_buffer[-buffer_size:]
@@ -444,8 +447,8 @@ def run_prediction_batch(
             w_scaler, h_scaler = w / WIDTH, h / HEIGHT
             img_scaler = (w_scaler, h_scaler)
 
-            tracknet_pred_dict = {'Frame':[], 'X':[], 'Y':[], 'Visibility':[], 'Inpaint_Mask':[],
-                                'Img_scaler': (w_scaler, h_scaler), 'Img_shape': (w, h)}
+        tracknet_pred_dict = {'Frame':[], 'X':[], 'Y':[], 'Visibility':[], 'Inpaint_Mask':[],
+                            'Img_scaler': (w_scaler, h_scaler), 'Img_shape': (w, h)}
 
         # Test on TrackNet
             tracknet.eval()
@@ -471,8 +474,7 @@ def run_prediction_batch(
 
                     # Predict
                     tmp_pred = predict(i, y_pred=y_pred, img_scaler=img_scaler)
-                    for key in tmp_pred.keys():
-                        tracknet_pred_dict[key].extend(tmp_pred[key])
+                    _extend_prediction_dict(tracknet_pred_dict, tmp_pred)
             else:
                 # Create dataset with overlap sampling for temporal ensemble
                 if large_video:
@@ -532,8 +534,7 @@ def run_prediction_batch(
 
                     # Predict
                     tmp_pred = predict(ensemble_i, y_pred=ensemble_y_pred, img_scaler=img_scaler)
-                    for key in tmp_pred.keys():
-                        tracknet_pred_dict[key].extend(tmp_pred[key])
+                    _extend_prediction_dict(tracknet_pred_dict, tmp_pred)
 
                     # Update buffer, keep last predictions for ensemble in next iteration
                     y_pred_buffer = y_pred_buffer[-buffer_size:]
@@ -563,8 +564,7 @@ def run_prediction_batch(
 
                         # Predict
                         tmp_pred = predict(i, c_pred=coor_inpaint, img_scaler=img_scaler)
-                        for key in tmp_pred.keys():
-                            inpaint_pred_dict[key].extend(tmp_pred[key])
+                        _extend_prediction_dict(inpaint_pred_dict, tmp_pred)
 
                 else:
                     # Create dataset with overlap sampling for temporal ensemble
@@ -624,8 +624,7 @@ def run_prediction_batch(
 
                         # Predict
                         tmp_pred = predict(ensemble_i, c_pred=ensemble_coor_inpaint, img_scaler=img_scaler)
-                        for key in tmp_pred.keys():
-                            inpaint_pred_dict[key].extend(tmp_pred[key])
+                        _extend_prediction_dict(inpaint_pred_dict, tmp_pred)
 
                         # Update buffer, keep last predictions for ensemble in next iteration
                         coor_inpaint_buffer = coor_inpaint_buffer[-buffer_size:]
