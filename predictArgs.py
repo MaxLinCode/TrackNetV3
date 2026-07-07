@@ -447,10 +447,10 @@ def run_prediction_batch(
             w_scaler, h_scaler = w / WIDTH, h / HEIGHT
             img_scaler = (w_scaler, h_scaler)
 
-        tracknet_pred_dict = {'Frame':[], 'X':[], 'Y':[], 'Visibility':[], 'Inpaint_Mask':[],
-                            'Img_scaler': (w_scaler, h_scaler), 'Img_shape': (w, h)}
+            tracknet_pred_dict = {'Frame':[], 'X':[], 'Y':[], 'Visibility':[], 'Inpaint_Mask':[],
+                                'Img_scaler': (w_scaler, h_scaler), 'Img_shape': (w, h)}
 
-        # Test on TrackNet
+            # Test on TrackNet
             tracknet.eval()
             seq_len = tracknet_seq_len
             if args.eval_mode == 'nonoverlap':
