@@ -7,7 +7,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from test import predict_location, get_ensemble_weight, generate_inpaint_mask
-from dataset import Shuttlecock_Trajectory_Dataset, Video_IterableDataset
+from dataset import Shuttlecock_Trajectory_Dataset, Video_IterableDataset, ChunkedVideoWindowDataset
 from utils.general import *
 import cv2
 
@@ -99,6 +99,101 @@ def _extend_prediction_dict(target, source):
             target[key] = []
         target[key].extend(values)
 
+def _resolve_num_workers(num_workers):
+    if num_workers is not None:
+        return num_workers
+    cpu_count = os.cpu_count() or 1
+    return min(8, max(0, cpu_count // 2))
+
+def _pin_memory_enabled(pin_memory):
+    return bool(pin_memory and DEVICE.type == 'cuda')
+
+def _to_device_float(x, normalize=False):
+    x = x.to(DEVICE, dtype=torch.float32, non_blocking=DEVICE.type == 'cuda')
+    if normalize:
+        x = x.div(255.)
+    return x
+
+def _run_tracknet_overlap_prediction(
+    video_file,
+    tracknet,
+    seq_len,
+    bg_mode,
+    batch_size,
+    eval_mode,
+    img_scaler,
+    video_range,
+    max_sample_num,
+    chunk_size_frames,
+    pin_memory,
+):
+    dataset = ChunkedVideoWindowDataset(
+        video_file,
+        seq_len=seq_len,
+        bg_mode=bg_mode,
+        max_sample_num=max_sample_num,
+        video_range=video_range,
+        chunk_size_frames=chunk_size_frames,
+    )
+    data_loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        drop_last=False,
+        num_workers=0,
+        pin_memory=_pin_memory_enabled(pin_memory),
+    )
+    video_len = dataset.video_len
+    print(f'Video length: {video_len}')
+
+    pred_dict = {'Frame':[], 'X':[], 'Y':[], 'Visibility':[], 'PeakValue':[]}
+    num_sample, sample_count = len(dataset), 0
+    if num_sample == 0:
+        return pred_dict, dataset, data_loader
+
+    buffer_size = seq_len - 1
+    batch_i = torch.arange(seq_len)
+    frame_i = torch.arange(seq_len-1, -1, -1)
+    y_pred_buffer = torch.zeros((buffer_size, seq_len, HEIGHT, WIDTH), dtype=torch.float32)
+    weight = get_ensemble_weight(seq_len, eval_mode)
+
+    for step, (i, x) in enumerate(tqdm(data_loader)):
+        x = _to_device_float(x, normalize=True)
+        b_size = i.shape[0]
+        with torch.no_grad():
+            y_pred = tracknet(x).detach().cpu()
+
+        y_pred_buffer = torch.cat((y_pred_buffer, y_pred), dim=0)
+        ensemble_i = []
+        ensemble_y_pred = []
+
+        for b in range(b_size):
+            if sample_count < buffer_size:
+                y_pred = y_pred_buffer[batch_i+b, frame_i].sum(0) / (sample_count+1)
+            else:
+                y_pred = (y_pred_buffer[batch_i+b, frame_i] * weight[:, None, None]).sum(0)
+
+            ensemble_i.append(i[b][0])
+            ensemble_y_pred.append(y_pred)
+            sample_count += 1
+
+            if sample_count == num_sample:
+                y_zero_pad = torch.zeros((buffer_size, seq_len, HEIGHT, WIDTH), dtype=torch.float32)
+                y_pred_buffer = torch.cat((y_pred_buffer, y_zero_pad), dim=0)
+
+                for f in range(1, seq_len):
+                    y_pred = y_pred_buffer[batch_i+b+f, frame_i].sum(0) / (seq_len-f)
+                    ensemble_i.append(i[-1][f])
+                    ensemble_y_pred.append(y_pred)
+
+        ensemble_i = torch.stack(ensemble_i, dim=0).reshape(-1, 1, 2)
+        ensemble_y_pred = torch.stack(ensemble_y_pred, dim=0).reshape(-1, 1, HEIGHT, WIDTH)
+        tmp_pred = predict(ensemble_i, y_pred=ensemble_y_pred, img_scaler=img_scaler)
+        _extend_prediction_dict(pred_dict, tmp_pred)
+        y_pred_buffer = y_pred_buffer[-buffer_size:]
+
+    return pred_dict, dataset, data_loader
+
 def run_prediction(
     video_file,
     tracknet_file='',
@@ -111,7 +206,11 @@ def run_prediction(
     traj_len=8,
     large_video=False,
     max_sample_num=1800,
-    reuse_models=None
+    reuse_models=None,
+    optimized_inference=True,
+    chunk_size_frames=4096,
+    num_workers=None,
+    pin_memory=True
 ):
     args = argparse.Namespace(
         video_file=video_file,
@@ -125,9 +224,13 @@ def run_prediction(
         traj_len=traj_len,
         large_video=large_video,
         max_sample_num=max_sample_num,
+        optimized_inference=optimized_inference,
+        chunk_size_frames=chunk_size_frames,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
     )
 
-    num_workers = args.batch_size if args.batch_size <= 16 else 16
+    num_workers = _resolve_num_workers(args.num_workers)
     video_file = args.video_file
     video_name = video_file.split('/')[-1][:-4].lower()
     video_range = args.video_range if args.video_range else None
@@ -138,6 +241,8 @@ def run_prediction(
     if not os.path.exists(args.save_dir):
         os.makedirs(args.save_dir)
 
+    inpaintnet = None
+    inpaintnet_seq_len = None
     if reuse_models:
         tracknet = reuse_models['tracknet']
         inpaintnet = reuse_models.get('inpaintnet')
@@ -176,6 +281,7 @@ def run_prediction(
 
     cap = cv2.VideoCapture(args.video_file)
     w, h = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+    cap.release()
     w_scaler, h_scaler = w / WIDTH, h / HEIGHT
     img_scaler = (w_scaler, h_scaler)
 
@@ -200,13 +306,28 @@ def run_prediction(
             data_loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=num_workers, drop_last=False)
 
         for step, (i, x) in enumerate(tqdm(data_loader)):
-            x = x.float().to(DEVICE)
+            x = _to_device_float(x)
             with torch.no_grad():
                 y_pred = tracknet(x).detach().cpu()
 
             # Predict
             tmp_pred = predict(i, y_pred=y_pred, img_scaler=img_scaler)
             _extend_prediction_dict(tracknet_pred_dict, tmp_pred)
+    elif args.optimized_inference:
+        tmp_pred, dataset, data_loader = _run_tracknet_overlap_prediction(
+            video_file=video_file,
+            tracknet=tracknet,
+            seq_len=seq_len,
+            bg_mode=bg_mode,
+            batch_size=args.batch_size,
+            eval_mode=args.eval_mode,
+            img_scaler=img_scaler,
+            video_range=video_range,
+            max_sample_num=args.max_sample_num,
+            chunk_size_frames=args.chunk_size_frames,
+            pin_memory=args.pin_memory,
+        )
+        _extend_prediction_dict(tracknet_pred_dict, tmp_pred)
     else:
         # Create dataset with overlap sampling for temporal ensemble
         if large_video:
@@ -232,7 +353,7 @@ def run_prediction(
         y_pred_buffer = torch.zeros((buffer_size, seq_len, HEIGHT, WIDTH), dtype=torch.float32)
         weight = get_ensemble_weight(seq_len, args.eval_mode)
         for step, (i, x) in enumerate(tqdm(data_loader)):
-            x = x.float().to(DEVICE)
+            x = _to_device_float(x)
             b_size, seq_len = i.shape[0], i.shape[1]
             with torch.no_grad():
                 y_pred = tracknet(x).detach().cpu()
@@ -401,7 +522,11 @@ def run_prediction_batch(
     traj_len=8,
     large_video=False,
     max_sample_num=1800,
-    reuse_models=None
+    reuse_models=None,
+    optimized_inference=True,
+    chunk_size_frames=4096,
+    num_workers=None,
+    pin_memory=True
 ):
     with torch.no_grad():
         args = argparse.Namespace(
@@ -415,9 +540,13 @@ def run_prediction_batch(
             traj_len=traj_len,
             large_video=large_video,
             max_sample_num=max_sample_num,
+            optimized_inference=optimized_inference,
+            chunk_size_frames=chunk_size_frames,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
         )
 
-        num_workers = args.batch_size if args.batch_size <= 16 else 16
+        num_workers = _resolve_num_workers(args.num_workers)
         if not os.path.exists(args.save_dir):
             os.makedirs(args.save_dir)
 
@@ -444,6 +573,7 @@ def run_prediction_batch(
 
             cap = cv2.VideoCapture(video_file)
             w, h = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+            cap.release()
             w_scaler, h_scaler = w / WIDTH, h / HEIGHT
             img_scaler = (w_scaler, h_scaler)
 
@@ -468,13 +598,28 @@ def run_prediction_batch(
                     data_loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=num_workers, drop_last=False)
 
                 for step, (i, x) in enumerate(tqdm(data_loader)):
-                    x = x.float().to(DEVICE)
+                    x = _to_device_float(x)
                     with torch.no_grad():
                         y_pred = tracknet(x).detach().cpu()
 
                     # Predict
                     tmp_pred = predict(i, y_pred=y_pred, img_scaler=img_scaler)
                     _extend_prediction_dict(tracknet_pred_dict, tmp_pred)
+            elif args.optimized_inference:
+                tmp_pred, dataset, data_loader = _run_tracknet_overlap_prediction(
+                    video_file=video_file,
+                    tracknet=tracknet,
+                    seq_len=seq_len,
+                    bg_mode=bg_mode,
+                    batch_size=args.batch_size,
+                    eval_mode=args.eval_mode,
+                    img_scaler=img_scaler,
+                    video_range=video_range,
+                    max_sample_num=args.max_sample_num,
+                    chunk_size_frames=args.chunk_size_frames,
+                    pin_memory=args.pin_memory,
+                )
+                _extend_prediction_dict(tracknet_pred_dict, tmp_pred)
             else:
                 # Create dataset with overlap sampling for temporal ensemble
                 if large_video:
@@ -500,7 +645,7 @@ def run_prediction_batch(
                 y_pred_buffer = torch.zeros((buffer_size, seq_len, HEIGHT, WIDTH), dtype=torch.float32)
                 weight = get_ensemble_weight(seq_len, args.eval_mode)
                 for step, (i, x) in enumerate(tqdm(data_loader)):
-                    x = x.float().to(DEVICE)
+                    x = _to_device_float(x)
                     b_size, seq_len = i.shape[0], i.shape[1]
                     with torch.no_grad():
                         y_pred = tracknet(x).detach().cpu()
