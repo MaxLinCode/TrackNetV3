@@ -1,5 +1,6 @@
 import os
 import argparse
+import hashlib
 import numpy as np
 from tqdm import tqdm
 
@@ -108,6 +109,36 @@ def _resolve_num_workers(num_workers):
 def _pin_memory_enabled(pin_memory):
     return bool(pin_memory and DEVICE.type == 'cuda')
 
+def _sha256_file(path, role):
+    if not path or not os.path.isfile(path):
+        raise ValueError(f'{role} must be an existing file for candidate provenance: {path!r}')
+    with open(path, 'rb') as handle:
+        return hashlib.file_digest(handle, 'sha256').hexdigest()
+
+def _load_candidate_api():
+    """Load BaddieVision's candidate API only when candidate export is requested."""
+    try:
+        from src.single_video.shuttle import ShuttleCandidateCollector, tracknet_candidate_frame_range
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            'candidate export requires running TrackNetV3 inside the BaddieVision checkout '
+            'with the BaddieVision repository root on PYTHONPATH'
+        ) from exc
+    return ShuttleCandidateCollector, tracknet_candidate_frame_range
+
+def _collect_candidate_heatmaps(collector, indices, heatmaps):
+    if collector is None:
+        return
+    indices = indices.detach().cpu().numpy() if torch.is_tensor(indices) else np.asarray(indices)
+    heatmaps = heatmaps.detach().cpu().numpy() if torch.is_tensor(heatmaps) else np.asarray(heatmaps)
+    if indices.shape[:2] != heatmaps.shape[:2]:
+        raise ValueError(
+            f'candidate indices/heatmaps shape mismatch: {indices.shape} != {heatmaps.shape}'
+        )
+    for batch_i in range(indices.shape[0]):
+        for sequence_i in range(indices.shape[1]):
+            collector.add(int(indices[batch_i, sequence_i, 1]), heatmaps[batch_i, sequence_i])
+
 def _to_device_float(x, normalize=False):
     x = x.to(DEVICE, dtype=torch.float32, non_blocking=DEVICE.type == 'cuda')
     if normalize:
@@ -126,6 +157,7 @@ def _run_tracknet_overlap_prediction(
     max_sample_num,
     chunk_size_frames,
     pin_memory,
+    candidate_collector=None,
 ):
     dataset = ChunkedVideoWindowDataset(
         video_file,
@@ -188,6 +220,7 @@ def _run_tracknet_overlap_prediction(
 
         ensemble_i = torch.stack(ensemble_i, dim=0).reshape(-1, 1, 2)
         ensemble_y_pred = torch.stack(ensemble_y_pred, dim=0).reshape(-1, 1, HEIGHT, WIDTH)
+        _collect_candidate_heatmaps(candidate_collector, ensemble_i, ensemble_y_pred)
         tmp_pred = predict(ensemble_i, y_pred=ensemble_y_pred, img_scaler=img_scaler)
         _extend_prediction_dict(pred_dict, tmp_pred)
         y_pred_buffer = y_pred_buffer[-buffer_size:]
@@ -210,7 +243,10 @@ def run_prediction(
     optimized_inference=True,
     chunk_size_frames=4096,
     num_workers=None,
-    pin_memory=True
+    pin_memory=True,
+    candidate_output_path=None,
+    candidate_thresholds=None,
+    candidate_threshold=None,
 ):
     args = argparse.Namespace(
         video_file=video_file,
@@ -228,6 +264,9 @@ def run_prediction(
         chunk_size_frames=chunk_size_frames,
         num_workers=num_workers,
         pin_memory=pin_memory,
+        candidate_output_path=candidate_output_path,
+        candidate_thresholds=candidate_thresholds,
+        candidate_threshold=candidate_threshold,
     )
 
     num_workers = _resolve_num_workers(args.num_workers)
@@ -281,6 +320,8 @@ def run_prediction(
 
     cap = cv2.VideoCapture(args.video_file)
     w, h = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+    fps = float(cap.get(cv2.CAP_PROP_FPS))
+    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     cap.release()
     w_scaler, h_scaler = w / WIDTH, h / HEIGHT
     img_scaler = (w_scaler, h_scaler)
@@ -291,6 +332,48 @@ def run_prediction(
     # Test on TrackNet
     tracknet.eval()
     seq_len = tracknet_seq_len
+    candidate_collector = None
+    if args.candidate_output_path:
+        ShuttleCandidateCollector, tracknet_candidate_frame_range = _load_candidate_api()
+        candidate_source_range = tracknet_candidate_frame_range(
+            frame_count, seq_len, args.eval_mode
+        )
+        if reuse_models:
+            inference_model_path = reuse_models.get('tracknet_model')
+            checkpoint_path = reuse_models.get('tracknet_checkpoint')
+        else:
+            inference_model_path = tracknet_script_path
+            checkpoint_path = args.tracknet_file
+        collector_kwargs = dict(
+            image_size=(w, h),
+            heatmap_size=(HEIGHT, WIDTH),
+            fps=fps,
+            checkpoint_sha256=_sha256_file(checkpoint_path, 'TrackNet checkpoint'),
+            inference_model_sha256=_sha256_file(inference_model_path, 'TrackNet inference model'),
+            inference_model_artifact=os.path.basename(inference_model_path),
+            tracknet_config={
+                'sequence_length': seq_len,
+                'background_mode': bg_mode,
+                'preprocessing': {
+                    'input_size': [WIDTH, HEIGHT],
+                    'source_color_order': 'BGR',
+                    'model_color_order': 'RGB',
+                    'resize_interpolation': 'bilinear',
+                    'value_range': [0.0, 1.0],
+                    'optimized_inference': bool(args.optimized_inference),
+                    'chunk_size_frames': int(args.chunk_size_frames),
+                    'median_max_sample_num': int(args.max_sample_num),
+                    'median_video_range_seconds': video_range,
+                },
+            },
+            overlap_ensemble_mode=args.eval_mode,
+            source_frame_range=candidate_source_range,
+        )
+        if args.candidate_threshold is not None:
+            collector_kwargs['threshold'] = args.candidate_threshold
+        elif args.candidate_thresholds is not None:
+            collector_kwargs['thresholds'] = args.candidate_thresholds
+        candidate_collector = ShuttleCandidateCollector(**collector_kwargs)
     if args.eval_mode == 'nonoverlap':
         # Create dataset with non-overlap sampling
         if large_video:
@@ -311,6 +394,7 @@ def run_prediction(
                 y_pred = tracknet(x).detach().cpu()
 
             # Predict
+            _collect_candidate_heatmaps(candidate_collector, i, y_pred)
             tmp_pred = predict(i, y_pred=y_pred, img_scaler=img_scaler)
             _extend_prediction_dict(tracknet_pred_dict, tmp_pred)
     elif args.optimized_inference:
@@ -326,6 +410,7 @@ def run_prediction(
             max_sample_num=args.max_sample_num,
             chunk_size_frames=args.chunk_size_frames,
             pin_memory=args.pin_memory,
+            candidate_collector=candidate_collector,
         )
         _extend_prediction_dict(tracknet_pred_dict, tmp_pred)
     else:
@@ -386,6 +471,7 @@ def run_prediction(
                         ensemble_y_pred = torch.cat((ensemble_y_pred, y_pred.reshape(1, 1, HEIGHT, WIDTH)), dim=0)
 
             # Predict
+            _collect_candidate_heatmaps(candidate_collector, ensemble_i, ensemble_y_pred)
             tmp_pred = predict(ensemble_i, y_pred=ensemble_y_pred, img_scaler=img_scaler)
             _extend_prediction_dict(tracknet_pred_dict, tmp_pred)
 
@@ -488,6 +574,8 @@ def run_prediction(
     if inpaintnet is not None and 'PeakValue' in tracknet_pred_dict:
         pred_dict['PeakValue'] = tracknet_pred_dict['PeakValue']
     write_pred_csv(pred_dict, save_file=out_csv_file)
+    if candidate_collector is not None:
+        candidate_collector.write(args.candidate_output_path)
 
     # Write video with predicted coordinates
     if args.output_video:
