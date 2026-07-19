@@ -759,6 +759,12 @@ class Video_IterableDataset(IterableDataset):
             start_frame = max(0, video_range[0] * self.fps)
             end_frame = min(video_range[1] * self.fps, self.video_len)
         video_seg_len = end_frame - start_frame
+        if video_seg_len <= 0:
+            raise ValueError(
+                "Cannot generate a median image from an empty video segment. "
+                f"video_len={self.video_len}, fps={self.fps}, "
+                f"video_range={video_range}, start_frame={start_frame}, end_frame={end_frame}"
+            )
 
         if video_seg_len > max_sample_num:
             sample_step = video_seg_len // max_sample_num
@@ -772,6 +778,13 @@ class Video_IterableDataset(IterableDataset):
             if not success:
                 break
             frame_list.append(frame)
+        if not frame_list:
+            raise ValueError(
+                "Failed to sample any frames while generating the median image. "
+                f"video_len={self.video_len}, fps={self.fps}, "
+                f"video_range={video_range}, start_frame={start_frame}, end_frame={end_frame}, "
+                f"sample_step={sample_step}"
+            )
         median = np.median(frame_list, 0)[..., ::-1] # BGR to RGB
         if self.bg_mode == 'concat':
             median = Image.fromarray(median.astype('uint8'))
@@ -811,4 +824,158 @@ class Video_IterableDataset(IterableDataset):
         frames /= 255.
         return frames
 
-        
+
+class ChunkedVideoWindowDataset(IterableDataset):
+    """Chunked TrackNet overlap inference dataset.
+
+    Frames are decoded and preprocessed once per chunk, then overlapping windows
+    are yielded by slicing the cached CHW frame tensor.
+    """
+    def __init__(self,
+        video_file,
+        seq_len=8,
+        bg_mode='',
+        HEIGHT=HEIGHT,
+        WIDTH=WIDTH,
+        chunk_size_frames=4096,
+        max_sample_num=1800,
+        video_range=None,
+        median=None
+    ):
+        assert bg_mode in ['', 'subtract', 'subtract_concat', 'concat'], f'Invalid bg_mode: {bg_mode}, should be "", subtract, subtract_concat or concat'
+        if chunk_size_frames <= 0:
+            raise ValueError(f'chunk_size_frames must be positive, got {chunk_size_frames}')
+
+        self.video_file = video_file
+        self.seq_len = seq_len
+        self.bg_mode = bg_mode
+        self.HEIGHT = HEIGHT
+        self.WIDTH = WIDTH
+        self.chunk_size_frames = chunk_size_frames
+
+        cap = cv2.VideoCapture(self.video_file)
+        self.video_len = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        self.fps = int(cap.get(cv2.CAP_PROP_FPS))
+        self.w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        self.h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        cap.release()
+
+        if self.bg_mode:
+            self.median = median if median is not None else self.__gen_median__(max_sample_num, video_range)
+
+    def __len__(self):
+        return max(0, self.video_len - self.seq_len + 1)
+
+    def __iter__(self):
+        cap = cv2.VideoCapture(self.video_file)
+        carry_frames = None
+        carry_indices = None
+        next_frame_i = 0
+
+        try:
+            while next_frame_i < self.video_len:
+                chunk_frames, chunk_indices = self.__read_chunk__(cap, next_frame_i)
+                if len(chunk_indices) == 0:
+                    break
+
+                if carry_frames is None:
+                    frames = chunk_frames
+                    indices = chunk_indices
+                else:
+                    frames = np.concatenate((carry_frames, chunk_frames), axis=0)
+                    indices = np.concatenate((carry_indices, chunk_indices), axis=0)
+
+                num_windows = len(indices) - self.seq_len + 1
+                for start_i in range(max(0, num_windows)):
+                    window_indices = indices[start_i:start_i+self.seq_len]
+                    data_idx = np.stack((np.zeros_like(window_indices), window_indices), axis=1).astype(np.int32)
+                    frames_window = frames[start_i:start_i+self.seq_len].reshape(-1, self.HEIGHT, self.WIDTH)
+                    if self.bg_mode == 'concat':
+                        frames_window = np.concatenate((self.median, frames_window), axis=0)
+                    yield data_idx, np.ascontiguousarray(frames_window)
+
+                carry_len = min(self.seq_len - 1, len(indices))
+                carry_frames = frames[-carry_len:] if carry_len else None
+                carry_indices = indices[-carry_len:] if carry_len else None
+                next_frame_i += len(chunk_indices)
+        finally:
+            cap.release()
+
+    def __read_chunk__(self, cap, start_frame):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+        frames = []
+        indices = []
+
+        for frame_i in range(start_frame, min(start_frame + self.chunk_size_frames, self.video_len)):
+            success, frame = cap.read()
+            if not success:
+                break
+            frames.append(self.__process_frame__(frame))
+            indices.append(frame_i)
+
+        if not frames:
+            channels = 1 if self.bg_mode == 'subtract' else 4 if self.bg_mode == 'subtract_concat' else 3
+            return np.empty((0, channels, self.HEIGHT, self.WIDTH), dtype=np.uint8), np.array([], dtype=np.int32)
+
+        return np.stack(frames, axis=0), np.asarray(indices, dtype=np.int32)
+
+    def __gen_median__(self, max_sample_num, video_range):
+        print('Generate median image...')
+        cap = cv2.VideoCapture(self.video_file)
+        if video_range is None:
+            start_frame, end_frame = 0, self.video_len
+        else:
+            start_frame = max(0, video_range[0] * self.fps)
+            end_frame = min(video_range[1] * self.fps, self.video_len)
+        video_seg_len = end_frame - start_frame
+        if video_seg_len <= 0:
+            cap.release()
+            raise ValueError(
+                "Cannot generate a median image from an empty video segment. "
+                f"video_len={self.video_len}, fps={self.fps}, "
+                f"video_range={video_range}, start_frame={start_frame}, end_frame={end_frame}"
+            )
+
+        sample_step = video_seg_len // max_sample_num if video_seg_len > max_sample_num else 1
+        frame_list = []
+        for i in range(start_frame, end_frame, sample_step):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+            success, frame = cap.read()
+            if not success:
+                break
+            frame_list.append(frame)
+        cap.release()
+
+        if not frame_list:
+            raise ValueError(
+                "Failed to sample any frames while generating the median image. "
+                f"video_len={self.video_len}, fps={self.fps}, "
+                f"video_range={video_range}, start_frame={start_frame}, end_frame={end_frame}, "
+                f"sample_step={sample_step}"
+            )
+
+        median = np.median(frame_list, 0)[..., ::-1]
+        if self.bg_mode == 'concat':
+            median = cv2.resize(median.astype('uint8'), (self.WIDTH, self.HEIGHT), interpolation=cv2.INTER_LINEAR)
+            median = np.moveaxis(median, -1, 0)
+        print('Median image generated.')
+        return median
+
+    def __process_frame__(self, frame):
+        img = frame[..., ::-1]
+
+        if self.bg_mode == 'subtract':
+            diff_img = np.sum(np.absolute(img - self.median), 2).astype('uint8')
+            diff_img = cv2.resize(diff_img, (self.WIDTH, self.HEIGHT), interpolation=cv2.INTER_LINEAR)
+            return diff_img.reshape(1, self.HEIGHT, self.WIDTH)
+
+        img_resized = cv2.resize(img, (self.WIDTH, self.HEIGHT), interpolation=cv2.INTER_LINEAR)
+        img_resized = np.moveaxis(img_resized, -1, 0)
+
+        if self.bg_mode == 'subtract_concat':
+            diff_img = np.sum(np.absolute(img - self.median), 2).astype('uint8')
+            diff_img = cv2.resize(diff_img, (self.WIDTH, self.HEIGHT), interpolation=cv2.INTER_LINEAR)
+            diff_img = diff_img.reshape(1, self.HEIGHT, self.WIDTH)
+            return np.concatenate((img_resized, diff_img), axis=0)
+
+        return img_resized
